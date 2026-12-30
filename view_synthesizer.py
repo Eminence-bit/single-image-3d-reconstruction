@@ -124,8 +124,8 @@ class ViewSynthesizer:
         # Reproject depth points to 3D
         depth_values = depth_map.flatten()
         
-        # Skip zero depth pixels
-        valid_mask = depth_values > 0
+        # Only finite, positive source depths describe visible points.
+        valid_mask = np.isfinite(depth_values) & (depth_values > 0)
         valid_pixels = pixels[:, valid_mask]
         valid_depths = depth_values[valid_mask]
         
@@ -139,33 +139,32 @@ class ViewSynthesizer:
         # Transform to world coordinates and then to new view
         points_new_view = extrinsic @ points_3d_homogeneous
         
-        # Project to 2D in the new view
+        # Reject points on or behind the target camera before projection.
+        in_front = np.isfinite(points_new_view).all(axis=0) & (points_new_view[2, :] > 0)
+        points_new_view = points_new_view[:, in_front]
+        source_indices = np.flatnonzero(valid_mask)[in_front]
+
+        # Project to 2D. Keep coordinates as floats until bounds are checked
+        # so non-finite or extremely large coordinates cannot overflow int32.
         points_2d_homogeneous = intrinsics @ points_new_view[:3, :]
-        points_2d = points_2d_homogeneous[:2, :] / (points_2d_homogeneous[2, :] + 1e-10)
-        
-        # Round to nearest pixel and check bounds
-        points_2d_int = np.round(points_2d).astype(np.int32)
-        
-        # Create new view image and depth map
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            points_2d = np.rint(points_2d_homogeneous[:2, :] / points_2d_homogeneous[2, :])
+
         new_view = np.zeros((height, width, 3), dtype=np.uint8)
         new_depth = np.zeros((height, width), dtype=np.float32)
-        
-        # Filter points within image bounds
-        mask = ((points_2d_int[0, :] >= 0) & 
-                (points_2d_int[0, :] < width) & 
-                (points_2d_int[1, :] >= 0) & 
-                (points_2d_int[1, :] < height))
-        
-        # Sort points by depth (nearest first for proper occlusion handling)
-        z_values = points_new_view[2, :]
-        sorted_indices = np.argsort(-z_values[mask])  # Descending order
-        
-        # Get pixel coordinates and corresponding values
-        x_coords = points_2d_int[0, mask][sorted_indices]
-        y_coords = points_2d_int[1, mask][sorted_indices]
-        rgb_values = image[np.unravel_index(np.where(valid_mask)[0][mask][sorted_indices], (height, width))]
-        depth_values = z_values[mask][sorted_indices]
-        
+        mask = (np.isfinite(points_2d).all(axis=0) &
+                (points_2d[0, :] >= 0) & (points_2d[0, :] < width) &
+                (points_2d[1, :] >= 0) & (points_2d[1, :] < height))
+
+        # Render farthest first so the nearest point wins at each pixel.
+        z_values = points_new_view[2, mask]
+        sorted_indices = np.argsort(-z_values)
+        points_2d_int = points_2d[:, mask].astype(np.int32)
+        x_coords = points_2d_int[0, sorted_indices]
+        y_coords = points_2d_int[1, sorted_indices]
+        rgb_values = image[np.unravel_index(source_indices[mask][sorted_indices], (height, width))]
+        depth_values = z_values[sorted_indices]
+
         # Render view with z-buffer approach
         for x_coord, y_coord, rgb_value, depth_value in zip(x_coords, y_coords, rgb_values, depth_values):
             # Only update if closer than existing depth
@@ -218,6 +217,8 @@ class ViewSynthesizer:
             result = cv2.bilateralFilter(result, 9, 75, 75)
             
             return result
+
+        return view
     
     def _create_views_collage(self, views, img_name, view_dir):
         """
